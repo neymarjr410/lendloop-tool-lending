@@ -1,0 +1,52 @@
+{
+  "name": "LendLoop — 03 Error Handler (Zero Silent Failures)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "err-trigger",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [180, 260],
+      "parameters": {}
+    },
+    {
+      "id": "redact-err",
+      "name": "Format Redacted Failure Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 260],
+      "parameters": {
+        "jsCode": "const ex = $input.first().json.execution || {};\nconst wf = $input.first().json.workflow || {};\nconst msg = String((ex.error && ex.error.message) || 'Unknown workflow error').slice(0, 240);\nreturn [{ json: {\n  workflowName: wf.name || 'LendLoop Workflow',\n  executionId: ex.id || 'unknown',\n  failedNode: (ex.lastNodeExecuted) || 'unknown',\n  errorSummary: msg,\n  occurredAtUtc: new Date().toISOString(),\n}}];"
+      }
+    },
+    {
+      "id": "alert-ops",
+      "name": "Alert Ops Error Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_ERROR_ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      }
+    }
+  ],
+  "connections": {
+    "Workflow Error Trigger": {
+      "main": [[{ "node": "Format Redacted Failure Summary", "type": "main", "index": 0 }]]
+    },
+    "Format Redacted Failure Summary": {
+      "main": [[{ "node": "Alert Ops Error Webhook", "type": "main", "index": 0 }]]
+    }
+  }
+}

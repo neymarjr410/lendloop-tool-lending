@@ -1,0 +1,63 @@
+{
+  "name": "LendLoop — 01 Loan Request & Status Notifications (HMAC Verified)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LendLoop — 03 Error Handler"
+  },
+  "nodes": [
+    {
+      "id": "webhook-in",
+      "name": "Loan Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 260],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-event",
+        "responseMode": "lastNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "verify-hmac",
+      "name": "Verify HMAC Signature & Replay Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 260],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst headers = $input.first().json.headers || {};\nconst ts = headers['x-lendloop-timestamp'] || headers['X-LendLoop-Timestamp'] || '';\nconst sig = (headers['x-lendloop-signature'] || headers['X-LendLoop-Signature'] || '').replace(/^sha256=/i, '');\nconst rawBody = $input.first().json.rawBody || JSON.stringify($input.first().json.body || {});\nif (!secret || !ts || !sig) { throw new Error('Unauthorized: missing HMAC header or secret'); }\nconst ageMs = Math.abs(Date.now() - Number(ts));\nif (!Number.isFinite(ageMs) || ageMs > 300000) { throw new Error('Replay guard: stale timestamp'); }\nconst expected = crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\nif (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {\n  throw new Error('Forbidden: invalid HMAC-SHA256 signature');\n}\nconst data = typeof $input.first().json.body === 'object' ? $input.first().json.body : JSON.parse(rawBody);\nreturn [{ json: { verified: true, loanId: data.loanId, eventType: data.eventType, status: data.status, toolName: data.toolName, dueDate: data.dueDate, recipientRole: data.recipientRole, recipientFirstName: data.recipientFirstName } }];"
+      }
+    },
+    {
+      "id": "send-minimized-notice",
+      "name": "Send Data-Minimized Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ eventType: $json.eventType, message: `Hi ${$json.recipientFirstName}, your LendLoop update for \"${$json.toolName}\" is now ${$json.status} (due ${$json.dueDate}).`, loanId: $json.loanId }) }}",
+        "options": {
+          "timeout": 8000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Loan Event Webhook": {
+      "main": [[{ "node": "Verify HMAC Signature & Replay Window", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC Signature & Replay Window": {
+      "main": [[{ "node": "Send Data-Minimized Notification", "type": "main", "index": 0 }]]
+    }
+  }
+}

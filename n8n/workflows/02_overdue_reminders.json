@@ -1,0 +1,122 @@
+{
+  "name": "LendLoop — 02 Daily Overdue Reminders (Signed + Idempotent Write-Back)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LendLoop — 03 Error Handler"
+  },
+  "nodes": [
+    {
+      "id": "daily-cron",
+      "name": "Daily 09:00 Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 260],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 9 * * *" }]
+        }
+      }
+    },
+    {
+      "id": "sign-get",
+      "name": "Sign Overdue Query Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 260],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nif (!secret) throw new Error('Missing LENDLOOP_WEBHOOK_SECRET env var');\nconst ts = String(Date.now());\nconst canonicalPath = '/api/n8n/overdue-loans';\nconst sig = 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${canonicalPath}`).digest('hex');\nreturn [{ json: { ts, sig, url: `${$env.CONVEX_SITE_URL}${canonicalPath}` } }];"
+      }
+    },
+    {
+      "id": "fetch-overdue",
+      "name": "Fetch Overdue Loans From Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [560, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.ts }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.sig }}" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "fanout-loans",
+      "name": "Split Overdue Loans & Sign Write-Back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [760, 260],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst loans = $input.first().json.overdueLoans || [];\nreturn loans.map((loan) => {\n  const bodyObj = {\n    loanId: loan.loanId,\n    idempotencyKey: loan.idempotencyKey,\n    status: 'sent',\n    summary: `Overdue reminder sent for ${loan.toolName} (due ${loan.dueDate})`,\n  };\n  const rawBody = JSON.stringify(bodyObj);\n  const ts = String(Date.now());\n  const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\n  return { json: { loan, rawBody, ts, sig } };\n});"
+      }
+    },
+    {
+      "id": "notify-borrower",
+      "name": "Send Borrower Overdue Reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [980, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ eventType: 'loan.overdue_reminder', message: `Hi ${$json.loan.borrowerFirstName}, friendly reminder: \"${$json.loan.toolName}\" was due on ${$json.loan.dueDate}. Please coordinate return in LendLoop.`, idempotencyKey: $json.loan.idempotencyKey }) }}"
+      }
+    },
+    {
+      "id": "writeback-convex",
+      "name": "Idempotent Write-Back to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ `${$env.CONVEX_SITE_URL}/api/n8n/reminder-status` }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $('Split Overdue Loans & Sign Write-Back').item.json.ts }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $('Split Overdue Loans & Sign Write-Back').item.json.sig }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $('Split Overdue Loans & Sign Write-Back').item.json.rawBody }}"
+      }
+    }
+  ],
+  "connections": {
+    "Daily 09:00 Schedule": {
+      "main": [[{ "node": "Sign Overdue Query Request", "type": "main", "index": 0 }]]
+    },
+    "Sign Overdue Query Request": {
+      "main": [[{ "node": "Fetch Overdue Loans From Convex", "type": "main", "index": 0 }]]
+    },
+    "Fetch Overdue Loans From Convex": {
+      "main": [[{ "node": "Split Overdue Loans & Sign Write-Back", "type": "main", "index": 0 }]]
+    },
+    "Split Overdue Loans & Sign Write-Back": {
+      "main": [[{ "node": "Send Borrower Overdue Reminder", "type": "main", "index": 0 }]]
+    },
+    "Send Borrower Overdue Reminder": {
+      "main": [[{ "node": "Idempotent Write-Back to Convex", "type": "main", "index": 0 }]]
+    }
+  }
+}
